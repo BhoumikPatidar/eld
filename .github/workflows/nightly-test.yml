@@ -13,7 +13,7 @@ permissions:
   contents: write
 jobs:
   build-and-runtest-nightly:
-    if: github.repository == 'qualcomm/eld'
+    if: github.repository == 'qualcomm/eld' || github.event_name == 'workflow_dispatch'
     # Keep the published SDK's build platform stable instead of tracking ubuntu-latest.
     runs-on: ubuntu-24.04
     env:
@@ -44,8 +44,17 @@ jobs:
 
       - name: Build and Test with Clang and show versions
         run: |
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+          dpkg-query -W clang-23 libc++1-23 libc++abi1-23 libunwind-23 || true
+          for lib in /usr/lib/llvm-23/lib/libc++.so.1 /usr/lib/llvm-23/lib/libc++abi.so.1; do
+            echo "Build-machine library: $lib"
+            readlink -f "$lib" || true
+            readelf -d "$lib" | grep -E 'NEEDED|SONAME|RPATH|RUNPATH' || true
+            sha256sum "$lib" || true
+          done
           echo "clang version"
           clang --version
+          ldd "$(command -v clang)"
           echo "clang++ version"
           clang++ -stdlib=libc++ --version
           echo "ld.lld version"
@@ -168,7 +177,7 @@ jobs:
             ld.eld
             CACHE STRING "")
           EOF
-          # LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF keeps runtimes in a common lib layout.
+          # Fork diagnostics restore the target directories used before November 25.
           # LLVM_ENABLE_LIBEDIT=OFF avoids an optional line-editing dependency in the SDK.
           # LLVM_ENABLE_LIBXML2=OFF avoids an optional XML dependency for SDK consumers.
           cmake -G Ninja \
@@ -178,7 +187,7 @@ jobs:
             -DLLVM_ENABLE_PROJECTS="llvm;clang;clang-tools-extra;lld" \
             -DCLANG_ENABLE_CIR=OFF \
             -DLLVM_ENABLE_RUNTIMES="compiler-rt;libcxx;libcxxabi;libunwind" \
-            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=${{ github.repository == 'qualcomm/eld' && 'OFF' || 'ON' }} \
             -DLIBUNWIND_INSTALL_HEADERS=ON \
             -DLIBUNWIND_INSTALL_LIBRARY=ON \
             -DLIBUNWIND_INSTALL_STATIC_LIBRARY=ON \
@@ -246,9 +255,36 @@ jobs:
       - name: Bundle binary shared library dependencies
         shell: bash
         run: |
+          set +e
+          INSTALL_DIR="${GITHUB_WORKSPACE}/install-nightly-toolchain"
+          diagnose_runtime_libraries() {
+            echo "Library diagnostics: $1"
+            echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
+            find "$INSTALL_DIR/lib" -maxdepth 2 \( -name 'libc++*.so*' -o -name 'libunwind.so*' \) -ls
+            find "$INSTALL_DIR/lib" -maxdepth 2 -type f \( -name 'libc++*.so*' -o -name 'libunwind.so*' \) \
+              -exec readelf -d {} \; -exec sha256sum {} \;
+            for tool in clang ld.eld; do
+              BIN="$INSTALL_DIR/bin/$tool"
+              echo "$tool dependencies with the build environment:"
+              ldd "$BIN"
+              echo "$tool dependencies without LD_LIBRARY_PATH:"
+              env -u LD_LIBRARY_PATH ldd "$BIN"
+              echo "$tool dependencies with only the newly built runtime folder:"
+              LD_LIBRARY_PATH="$INSTALL_DIR/lib/x86_64-unknown-linux-gnu" ldd "$BIN"
+              echo "$tool startup without LD_LIBRARY_PATH:"
+              env -u LD_LIBRARY_PATH "$BIN" --version
+            done
+          }
+          cat "$INSTALL_DIR/BUILD-METADATA.txt"
+          find "${GITHUB_WORKSPACE}/obj" -name CMakeCache.txt \
+            -exec grep -H -E '^(LLVM_ENABLE_PER_TARGET_RUNTIME_DIR|CMAKE_INSTALL_RPATH|RUNTIMES_CMAKE_ARGS):' {} \;
+          diagnose_runtime_libraries "before bundling"
           bash "${SCRIPTS_DIR}/BundleSharedLibDeps.sh" \
             "${{ github.workspace }}/install-nightly-toolchain" \
             clang clang++ ld.eld lld ld.lld clangd clang-tidy clang-format
+          BUNDLE_STATUS=$?
+          echo "Bundling exit status: $BUNDLE_STATUS"
+          diagnose_runtime_libraries "after bundling"
 
           for tool in ld.eld clang; do
             BIN="${{ github.workspace }}/install-nightly-toolchain/bin/${tool}"
@@ -257,6 +293,7 @@ jobs:
               readelf -d "${BIN}" | grep -E 'RPATH|RUNPATH' || true
             fi
           done
+          exit "$BUNDLE_STATUS"
 
       - name: Prune ccache before save
         if: always() && steps.build_toolchain.outcome == 'success'
@@ -307,9 +344,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
         with:
           name: install-nightly-toolchain.tar.xz
-          path: install-nightly-toolchain.tar.xz
-          # Keep a fallback copy in case the workflow fails before cleanup.
-          retention-days: 7
+          path: |
+            install-nightly-toolchain.tar.xz
+            install-nightly-toolchain.tar.xz.sha256
+            eld-unstable.tar.xz
+          retention-days: 90
 
       - name: Check if biannual release day (Jan 1 or Jul 1)
         id: release_day
@@ -322,7 +361,7 @@ jobs:
           fi
 
       - name: Upload ELD release to GitHub
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && steps.release_day.outputs.is_release_day == 'true')
+        if: github.repository == 'qualcomm/eld' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && steps.release_day.outputs.is_release_day == 'true'))
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           tag_name: nightly
@@ -359,7 +398,7 @@ jobs:
           branch-name: "${{env.BUILD_BRANCH}}"
 
       - name: Delete older nightly toolchains
-        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+        if: github.repository == 'qualcomm/eld' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
         continue-on-error: true
         uses: ./llvm-project/llvm/tools/eld/.github/workflows/DeleteOldArtifacts
         with:
