@@ -1,8 +1,8 @@
 {
   "summary": {
-    "artifactCount": 5,
-    "activeArtifacts": 5,
-    "totalSize": "1.02 GB"
+    "artifactCount": 4,
+    "activeArtifacts": 4,
+    "totalSize": "847.30 MB"
   },
   "workflows": [
     {
@@ -31,12 +31,6 @@
           "size": "194.87 MB",
           "createdAt": "2026-09-15T10:30:28Z",
           "expiresAt": "2026-12-14T07:12:09Z"
-        },
-        {
-          "name": "install-nightly-toolchain.tar.xz",
-          "size": "194.77 MB",
-          "createdAt": "2026-09-14T10:16:05Z",
-          "expiresAt": "2026-12-13T07:20:09Z"
         }
       ]
     }
